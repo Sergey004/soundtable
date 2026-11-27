@@ -10,6 +10,7 @@ bool MainComponent::unloadAtlasResources() {
     atlasImage_ = juce::Image();
     atlasSprites_.clear();
     atlasIconCache_.clear();
+    atlasTintedIconCache_.clear();
     return false;
 }
 

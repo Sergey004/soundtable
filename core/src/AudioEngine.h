@@ -52,6 +52,16 @@ public:
     AudioEngine();
     ~AudioEngine() override;
 
+    // Opens the default audio device and starts the callback. This is
+    // deliberately *not* done in the constructor: on Windows the WASAPI
+    // device activation can block, and doing it before the window exists
+    // leaves the user staring at a black window. Call this once the UI
+    // is up (see SoundtableApplication::initialise).
+    //
+    // Set the environment variable SOUNDTABLE_NO_AUDIO=1 to skip audio
+    // completely (headless runs, CI, quick visual checks).
+    void startAudio();
+
     // Explicitly shuts down the underlying audio device and detaches
     // this instance from the JUCE AudioDeviceManager. This can be
     // called from the main (UI) thread during application shutdown
@@ -144,6 +154,24 @@ public:
     // when the underlying voice level does not toggle between 0 and
     // a non-zero value.
     void triggerVoiceEnvelope(int index);
+
+    // Seconds elapsed since the given voice last started a note, or a
+    // negative value when it never triggered. Used for the elastic
+    // "note trigger" animation of the module bodies.
+    [[nodiscard]] double secondsSinceVoiceTrigger(int index) const noexcept
+    {
+        if (index < 0 || index >= kMaxVoices) {
+            return -1.0;
+        }
+
+        const auto stamp = voiceTriggerSeconds_[index].load(
+            std::memory_order_relaxed);
+        if (stamp <= 0.0) {
+            return -1.0;
+        }
+
+        return juce::Time::getMillisecondCounterHiRes() / 1000.0 - stamp;
+    }
 
     // SoundFont / Sampleplay integration ---------------------------------
 
@@ -311,6 +339,14 @@ public:
     [[nodiscard]] double transportBeats() const noexcept
     {
         return transportBeatsAudio_.load(std::memory_order_relaxed);
+    }
+
+    // True when the most recent audio block produced any non-zero
+    // output, i.e. something is currently audible. Used by the UI to
+    // decide whether the animated visuals need full-rate repaints.
+    [[nodiscard]] bool hasAudibleOutput() const noexcept
+    {
+        return hasPendingOutput_.load(std::memory_order_relaxed);
     }
 
     // Enables or disables active audio processing. When disabled and
@@ -541,6 +577,10 @@ private:
     // enter a fully idle, low-CPU state.
     std::atomic<bool> hasPendingOutput_{false};
 
+    // Timestamp (in seconds) of the last note trigger per voice, used
+    // for the elastic module animation.
+    std::atomic<double> voiceTriggerSeconds_[kMaxVoices]{};
+
     // Optional FluidSynth-based synthesiser used by Sampleplay
     // modules. Owned by the audio engine and rendered alongside the
     // procedural oscillators.
@@ -767,7 +807,8 @@ private:
     std::atomic<double> loopBeatPhase_{0.0};
 
     // Non-copyable helper to access the AudioFormatManager without
-    // reinitialising it on every load.
+    // reinitialising it on every load. JUCE 9 no longer registers the
+    // built-in formats automatically, so they are added explicitly.
     juce::AudioFormatManager loopFormatManager_;
 
     // Cache of decoded loop buffers keyed by absolute path so that

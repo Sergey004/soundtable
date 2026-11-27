@@ -9,7 +9,12 @@
 
 #include <array>
 #include <cmath>
+#include <cstdlib>
 #include <memory>
+
+#if JUCE_LINUX || JUCE_BSD
+#include <juce_opengl/juce_opengl.h>
+#endif
 
 #include "AudioEngine.h"
 #include "core/AudioModules.h"
@@ -65,7 +70,7 @@ void MainComponent::renderTableBackgroundIfNeeded(
                                          ? juce::Colour::fromRGB(
                                                0x80, 0x1a, 0x1a)
                                          : juce::Colour::fromRGB(
-                                               0x00, 0x1a, 0x80);
+                                               0x00, 0x0c, 0x28);
 
     const float borderThickness = 40.0F;
     const float outerRadius = tableRadius + borderThickness;
@@ -97,19 +102,29 @@ void MainComponent::renderTableBackgroundIfNeeded(
         g.fillPath(borderRing);
     }
 
-    g.setColour(tableColour);
-    g.fillEllipse(centre.x - tableRadius, centre.y - tableRadius,
-                  tableRadius * 2.0F, tableRadius * 2.0F);
+    if (tableTexture_.isValid()) {
+        // Original tabletop texture (blanktable.png) stretched over the
+        // musical surface.
+        g.setColour(tableColour);
+        g.fillEllipse(centre.x - tableRadius, centre.y - tableRadius,
+                      tableRadius * 2.0F, tableRadius * 2.0F);
+        g.drawImage(tableTexture_, juce::Rectangle<float>(
+                           centre.x - tableRadius, centre.y - tableRadius,
+                           tableRadius * 2.0F, tableRadius * 2.0F));
+    } else {
+        g.setColour(tableColour);
+        g.fillEllipse(centre.x - tableRadius, centre.y - tableRadius,
+                      tableRadius * 2.0F, tableRadius * 2.0F);
+    }
 
     tableBackgroundDirty_ = false;
 }
 
-void MainComponent::repaintWithRateLimit()
+void MainComponent::repaintWithRateLimit(double maxRepaintsPerSecond)
 {
     const double nowSeconds =
         juce::Time::getMillisecondCounterHiRes() / 1000.0;
-    constexpr double kMaxRepaintsPerSecond = 60.0;
-    const double minRepaintInterval = 1.0 / kMaxRepaintsPerSecond;
+    const double minRepaintInterval = 1.0 / maxRepaintsPerSecond;
 
     if (nowSeconds - lastRepaintSeconds_ >= minRepaintInterval) {
         repaint();
@@ -852,7 +867,182 @@ MainComponent::MainComponent(AudioEngine& audioEngine,
     // advanced from `timerCallback` using `transportBeats()`) and
     // makes each note fire closer to its ideal beat. 240 Hz
     // corresponds to a nominal resolution of ~4.2 ms.
+    // Module palette for adding new cubes (original types.xml).
+    loadModulePalette();
+
+    // Original table surface texture from the Reactable resources.
+    tableTexture_ = juce::ImageFileFormat::loadFrom(
+        soundtable::ui::loadFile("Resources/blanktable.png"));
+    if (! tableTexture_.isValid()) {
+        juce::Logger::writeToLog(
+            "[soundtable-core] Table texture not found, using flat colour");
+    }
+
+#if JUCE_LINUX || JUCE_BSD
+    // Optional GPU compositing path (Linux only; on Windows the
+    // Direct2D backend is enabled by JUCE 8 by default). Opt-in via
+    // SOUNDTABLE_RENDERER=gl: with a real GPU this moves rasterisation
+    // off the CPU, but under software-GL (llvmpipe/Xvfb) it is slower
+    // than the native software renderer. If the GL context cannot be
+    // created (e.g. GLX unavailable on a Wayland session), the watchdog
+    // in timerCallback detaches again and the app stays on the
+    // software renderer.
+    const char* rendererEnv = std::getenv("SOUNDTABLE_RENDERER");
+    const bool wantGlRenderer =
+        rendererEnv != nullptr &&
+        juce::String(rendererEnv).trim().equalsIgnoreCase("gl");
+    if (wantGlRenderer) {
+        glContext_.setRenderer(this);
+        glContext_.setComponentPaintingEnabled(true);
+        // No setContinuousRepainting: frames are driven by the same
+        // rate-limited repaint() policy as the software path (60 fps
+        // while animating, 20 fps idle), otherwise the GL thread would
+        // repaint the full component tree as fast as it can.
+        glContext_.setOpenGLVersionRequired(
+            juce::OpenGLContext::openGL3_2);
+        glContext_.attachTo(*this);
+        glAttachSeconds_ =
+            juce::Time::getMillisecondCounterHiRes() / 1000.0;
+        juce::Logger::writeToLog(
+            "[soundtable-core] Requested OpenGL compositing renderer");
+    } else {
+        juce::Logger::writeToLog(
+            "[soundtable-core] Using software renderer (SOUNDTABLE_RENDERER=software)");
+    }
+#endif
+
     startTimerHz(240);
+}
+
+MainComponent::~MainComponent()
+{
+#if JUCE_LINUX || JUCE_BSD
+    glContext_.detach();
+#endif
+}
+
+#if JUCE_LINUX || JUCE_BSD
+void MainComponent::newOpenGLContextCreated()
+{
+    glContextReady_ = true;
+    juce::Logger::writeToLog(
+        "[soundtable-core] OpenGL compositing context created (GPU path)");
+}
+
+void MainComponent::renderOpenGL()
+{
+    // Component-painting mode: the whole component tree is rendered into
+    // the context framebuffer via OpenGLGraphicsContext; nothing to do
+    // here.
+}
+
+void MainComponent::openGLContextClosing()
+{
+    glContextReady_ = false;
+}
+#endif
+
+void MainComponent::loadModulePalette()
+{
+    const auto typesFile = soundtable::ui::loadFile("Resources/types.xml");
+    modulePalette_ = soundtable::ui::LoadModulePalette(typesFile);
+
+    juce::Logger::writeToLog(
+        "[soundtable-core] Module palette: " +
+        juce::String(static_cast<int>(modulePalette_.size())) + " types");
+
+}
+
+juce::Rectangle<float> MainComponent::getModulePaletteCellBounds(
+    std::size_t paletteIndex) const
+{
+    if (modulePaletteBounds_.isEmpty()) {
+        return {};
+    }
+
+    constexpr int kColumns = 3;
+    constexpr float kCell = 58.0F;
+    constexpr float kLabel = 14.0F;
+
+    const auto column = static_cast<int>(paletteIndex) % kColumns;
+    const auto row = static_cast<int>(paletteIndex) / kColumns;
+
+    return modulePaletteBounds_.withTrimmedTop(kLabel)
+        .withX(modulePaletteBounds_.getX() + column * kCell)
+        .withY(modulePaletteBounds_.getY() + kLabel + row * kCell)
+        .withSize(kCell, kCell);
+}
+
+bool MainComponent::addModuleFromPalette(std::size_t paletteIndex)
+{
+    if (paletteIndex >= modulePalette_.size()) {
+        return false;
+    }
+
+    const auto& entry = modulePalette_[paletteIndex];
+
+    // Unique module id and tracking id for the new cube.
+    const auto moduleId = ("palette_" + entry.name.toLowerCase() + "_" +
+                           juce::String(static_cast<int>(nextPaletteTrackingId_)))
+                              .toStdString();
+    const auto trackingId = nextPaletteTrackingId_++;
+
+    auto module = soundtable::ui::CreateModuleForPaletteEntry(entry, moduleId);
+    if (module == nullptr) {
+        return false;
+    }
+
+    if (!scene_.AddModule(std::move(module))) {
+        return false;
+    }
+
+    // Place the new cube in the middle of the table.
+    const soundtable::ObjectInstance object(trackingId, moduleId, 0.0F, 0.0F,
+                                            0.0F, false);
+    scene_.UpsertObject(object);
+
+    juce::Logger::writeToLog(
+        "[soundtable-core] Added module from palette: " + entry.name);
+
+    audioEngine_.rebuildAudioGraphFromScene(scene_);
+    repaintWithRateLimit();
+    return true;
+}
+
+juce::Image MainComponent::getTintedAtlasIcon(const std::string& iconId,
+                                               int destWidth,
+                                               int destHeight,
+                                               juce::Colour tint)
+{
+    const auto mask = getCachedAtlasIcon(iconId, destWidth, destHeight);
+    if (!mask.isValid()) {
+        return {};
+    }
+
+    const juce::Colour base = tint.withAlpha(1.0F);
+    const auto key = iconId + "#" + std::to_string(destWidth) + "x" +
+                     std::to_string(destHeight) + "#" +
+                     std::to_string(base.getARGB());
+
+    const auto cacheIt = atlasTintedIconCache_.find(key);
+    if (cacheIt != atlasTintedIconCache_.end() &&
+        cacheIt->second.isValid()) {
+        return cacheIt->second;
+    }
+
+    juce::Image tinted(juce::Image::ARGB, destWidth, destHeight, true);
+    for (int y = 0; y < destHeight; ++y) {
+        for (int x = 0; x < destWidth; ++x) {
+            const float coverage = mask.getPixelAt(x, y).getAlpha();
+            if (coverage <= 0.0F) {
+                continue;
+            }
+            tinted.setPixelAt(x, y, base.withAlpha(coverage));
+        }
+    }
+
+    atlasTintedIconCache_[key] = tinted;
+    return tinted;
 }
 
 juce::Image MainComponent::getCachedAtlasIcon(const std::string& iconId,

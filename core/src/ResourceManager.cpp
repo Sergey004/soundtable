@@ -2,7 +2,10 @@
 
 #include <cstdlib>
 #include <iostream>
+
+#if defined(SOUNDTABLE_HAVE_LIBZIP)
 #include <zip.h>
+#endif
 
 namespace soundtable {
 
@@ -138,6 +141,7 @@ juce::File ResourceManager::findResourcesZip() const
 
 bool ResourceManager::extractResourcesZip(const juce::File& zipFile)
 {
+#if defined(SOUNDTABLE_HAVE_LIBZIP)
     // Open the ZIP file using libzip.
     int zipError = 0;
     zip_t* zipPtr = zip_open(zipFile.getFullPathName().toRawUTF8(), 0, &zipError);
@@ -241,6 +245,86 @@ bool ResourceManager::extractResourcesZip(const juce::File& zipFile)
     juce::Logger::writeToLog("[ResourceManager] ZIP extraction completed successfully");
 
     return true;
+#else
+    // Fallback when libzip is not available (e.g. Windows builds): use JUCE's
+    // built-in zip reader, which does not require any external dependency.
+    juce::FileInputStream input(zipFile);
+    if (!input.openedOk()) {
+        juce::Logger::writeToLog(
+            "[ResourceManager] Failed to open ZIP file: " +
+            zipFile.getFullPathName());
+        return false;
+    }
+
+    juce::ZipFile zip(input);
+    const juce::String resourcePath(resourceDir_);
+    const int numEntries = zip.getNumEntries();
+
+    for (int i = 0; i < numEntries; ++i) {
+        const auto* entry = zip.getEntry(i);
+        if (entry == nullptr) {
+            juce::Logger::writeToLog(
+                "[ResourceManager] Failed to read ZIP entry index: " + juce::String(i));
+            return false;
+        }
+
+        const juce::String entryName(entry->filename);
+        const juce::File targetFile = juce::File(resourcePath).getChildFile(entryName);
+
+        // If the entry is a directory (ends with /), create it.
+        if (entryName.endsWithChar('/')) {
+            if (!targetFile.isDirectory()) {
+                const auto createDirResult = targetFile.createDirectory();
+                if (!createDirResult.wasOk()) {
+                    juce::Logger::writeToLog(
+                        "[ResourceManager] Failed to create directory: " +
+                        createDirResult.getErrorMessage());
+                    return false;
+                }
+            }
+            continue;
+        }
+
+        // Create parent directories if needed.
+        const juce::File parentDir = targetFile.getParentDirectory();
+        if (!parentDir.isDirectory()) {
+            const auto createDirResult = parentDir.createDirectory();
+            if (!createDirResult.wasOk()) {
+                juce::Logger::writeToLog(
+                    "[ResourceManager] Failed to create parent directory: " +
+                    createDirResult.getErrorMessage());
+                return false;
+            }
+        }
+
+        // Extract the file.
+        auto entryStream = zip.createStreamForEntry(i);
+        if (entryStream == nullptr) {
+            juce::Logger::writeToLog(
+                "[ResourceManager] Failed to open ZIP entry: " + entryName);
+            return false;
+        }
+
+        juce::MemoryBlock fileData;
+        entryStream->readIntoMemoryBlock(fileData, -1);
+
+        // Write the file to disk.
+        if (!targetFile.replaceWithData(fileData.getData(), fileData.getSize())) {
+            juce::Logger::writeToLog(
+                "[ResourceManager] Failed to write file: " +
+                targetFile.getFullPathName());
+            return false;
+        }
+
+        juce::Logger::writeToLog("[ResourceManager] Extracted: " + entryName);
+    }
+
+    // Create the extraction marker.
+    createExtractionMarker();
+    juce::Logger::writeToLog("[ResourceManager] ZIP extraction completed successfully");
+
+    return true;
+#endif  // SOUNDTABLE_HAVE_LIBZIP
 }
 
 void ResourceManager::createExtractionMarker() const

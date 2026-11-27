@@ -1,5 +1,7 @@
 #pragma once
 
+#include <atomic>
+#include <map>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -8,6 +10,10 @@
 #include <memory>
 
 #include <juce_gui_extra/juce_gui_extra.h>
+
+#if JUCE_LINUX || JUCE_BSD
+#include <juce_opengl/juce_opengl.h>
+#endif
 
 #include "MainComponent_TextScroll.h"
 #include "MainComponent_XYControl.h"
@@ -21,16 +27,38 @@ class LoopModule;
 }  // namespace soundtable
 
 #include "MainComponent_LoopFileBrowser.h"
+#include "ModulePalette.h"
 
 #include "TrackingOscReceiver.h"
 #include "core/AudioGraph.h"
 #include "core/Scene.h"
 
-class MainComponent : public juce::Component, public juce::Timer {
+class MainComponent : public juce::Component,
+                      public juce::Timer
+#if JUCE_LINUX || JUCE_BSD
+                      ,
+                      private juce::OpenGLRenderer
+#endif
+{
 public:
     explicit MainComponent(AudioEngine& audioEngine,
                            juce::String initialSessionPath = {});
-    ~MainComponent() override = default;
+    ~MainComponent() override;
+
+#if JUCE_LINUX || JUCE_BSD
+    // GPU compositing path (Linux): the whole component tree is painted
+    // through an OpenGLGraphicsContext on the GL render thread, moving
+    // rasterisation off the CPU. Controlled via SOUNDTABLE_RENDERER
+    // (gl|software; default gl). See constructor and timerCallback.
+    void newOpenGLContextCreated() override;
+    void renderOpenGL() override;
+    void openGLContextClosing() override;
+
+    juce::OpenGLContext glContext_;
+    std::atomic<bool> glContextReady_{false};
+    double glAttachSeconds_{0.0};
+    bool glFallbackTriggered_{false};
+#endif
 
     void paint(juce::Graphics& g) override;
     void resized() override;
@@ -75,6 +103,17 @@ public:
         const std::vector<soundtable::AudioGraph::Edge>& graphEdges,
         const std::vector<soundtable::AudioGraph::Edge>& audioEdges,
         float globalVolumeGain);
+
+    // Request a repaint while enforcing a global rate-limit so
+    // that the UI does not exceed the target frame rate even when
+    // multiple sources (timer, input handlers) trigger repaints.
+    // Public so that InteractionSystem can route its repaint requests
+    // through the limiter as well.
+    void repaintWithRateLimit(double maxRepaintsPerSecond = 60.0);
+
+    // Reduced repaint rate used when nothing is actively animating
+    // (no interaction, no audible audio). See timerCallback.
+    static constexpr double kIdleRepaintsPerSecond = 20.0;
 
 private:
     struct GeometryCache {
@@ -188,6 +227,30 @@ private:
     // Tracking state for simple click-and-drag interaction.
     std::int64_t draggedObjectId_{0};
 
+    // ------------------------------------------------------------------
+    // Multi-touch.
+    //
+    // The original Reactable is a multitouch instrument: several fingers
+    // can manipulate different modules at the same time. The first
+    // (primary) pointer keeps the full single-pointer gesture set (side
+    // control bars, module panels, radial mode menus); any additional
+    // pointer grabs a module body and drags/rotates it independently.
+    // ------------------------------------------------------------------
+    struct MultiTouchPointer {
+        std::int64_t objectId{0};
+        juce::Point<float> grabOffset{};
+        float grabAngleRadians{0.0F};
+        juce::Point<float> lastPosition{};
+    };
+
+    std::map<int, MultiTouchPointer> multiTouchPointers_;
+    int primaryPointerId_{-1};
+
+    void beginMultiTouchPointer(int pointerId, juce::Point<float> position);
+    void updateMultiTouchPointer(int pointerId, juce::Point<float> position);
+    void endMultiTouchPointer(int pointerId);
+    std::int64_t findModuleAtPosition(juce::Point<float> position) const;
+
     // Last known angle in degrees for each tracked object, used to
     // compute per-frame rotation deltas that modulate module
     // frequency parameters.
@@ -239,6 +302,7 @@ private:
     InputActivityKind lastInputActivityKind_{InputActivityKind::kNone};
     double lastInputActivitySeconds_{0.0};
     double inputActivityPulseSeconds_{0.0};
+    bool renderingEngineLogged_{false};
 
     // Sampleplay instrument label visibility: per-module timestamp of
     // the last time the instrument was changed or the module entered
@@ -456,6 +520,7 @@ private:
     // cached images remain in SingleChannel format so they can still
     // be tinted at paint time via Graphics::setColour.
     std::unordered_map<std::string, juce::Image> atlasIconCache_;
+    std::unordered_map<std::string, juce::Image> atlasTintedIconCache_;
 
     // Dock (right-hand strip) scroll state.
     float dockScrollOffset_{0.0F};
@@ -478,11 +543,6 @@ private:
     void invalidateTableBackground();
     void renderTableBackgroundIfNeeded(const juce::Rectangle<int>& bounds);
 
-    // Request a repaint while enforcing a global rate-limit so
-    // that the UI does not exceed the target frame rate even when
-    // multiple sources (timer, input handlers) trigger repaints.
-    void repaintWithRateLimit();
-
     void invalidateDockBackground();
     void renderDockBackgroundIfNeeded(
         const juce::Rectangle<int>& dockBounds);
@@ -493,6 +553,16 @@ private:
     // desired tint colour on the Graphics context. Returns an
     // invalid image if the sprite is not found or the atlas is not
     // loaded.
+    // Returns a pre-tinted ARGB copy of an atlas sprite. JUCE 9's
+    // Direct2D backend does not tint SingleChannel images, so the
+    // colour is baked into an ARGB image instead of relying on the
+    // graphics colour at draw time. Apply any additional transparency
+    // with Graphics::setOpacity().
+    [[nodiscard]] juce::Image getTintedAtlasIcon(const std::string& iconId,
+                                                  int destWidth,
+                                                  int destHeight,
+                                                  juce::Colour tint);
+
     [[nodiscard]] juce::Image getCachedAtlasIcon(const std::string& iconId,
                                                  int destWidth,
                                                  int destHeight);
@@ -501,7 +571,10 @@ private:
                                  float cx,
                                  float cy,
                                  float nodeRadius,
-                                 juce::Colour bodyColour);
+                                 juce::Colour bodyColour,
+                                 const soundtable::AudioModule* module,
+                                 float visualAngleRadians = 0.0F,
+                                 float bodyScale = 1.0F);
 
     void paintNodeSideControls(juce::Graphics& g,
                                const soundtable::ObjectInstance& object,
@@ -522,7 +595,9 @@ private:
                                     float cx,
                                     float cy,
                                     float nodeRadius,
-                                    juce::Colour bodyColour);
+                                    juce::Colour bodyColour,
+                                    float visualAngleRadians = 0.0F,
+                                    float bodyScale = 1.0F);
 
     void paintNodeModeOverlayAndIcons(juce::Graphics& g,
                                       const soundtable::ObjectInstance& object,
@@ -591,6 +666,29 @@ private:
     // Per-module panel state; allows multiple detail panels to be
     // open simultaneously, one per logical module.
     std::unordered_map<std::string, ModulePanelState> modulePanels_;
+
+    // Smoothed visual rotation per object (the original eases the
+    // tangible rotation instead of snapping to it).
+    std::unordered_map<std::int64_t, float> displayedAngles_;
+    double lastAngleUpdateSeconds_{0.0};
+
+    // Original table surface texture (blanktable.png from the Reactable
+    // resources).
+    juce::Image tableTexture_;
+
+    // Module palette: the original Reactable lets the user add cubes to
+    // the table. The available types are taken from the original
+    // types.xml, the "+" button in the dock opens the palette.
+    std::vector<soundtable::ui::ModulePaletteEntry> modulePalette_;
+    bool modulePaletteOpen_{false};
+    juce::Rectangle<float> modulePaletteBounds_{};
+    juce::Rectangle<float> moduleAddButtonBounds_{};
+    std::int64_t nextPaletteTrackingId_{900000};
+
+    void loadModulePalette();
+    bool addModuleFromPalette(std::size_t paletteIndex);
+    juce::Rectangle<float> getModulePaletteCellBounds(
+        std::size_t paletteIndex) const;
 
     // Lightweight per-LoopModule browser state and associated
     // TextScrollList. The concrete behaviour lives in the

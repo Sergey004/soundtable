@@ -135,8 +135,9 @@ void paintModuleEnvelopeView(
 
         const int destX = juce::roundToInt(b.getX());
         const int destY = juce::roundToInt(b.getY());
-        g.setColour(juce::Colours::white.withAlpha(0.90F));
+        g.setOpacity(0.90F);
         g.drawImageAt(iconImage, destX, destY);
+        g.setOpacity(1.0F);
     };
 
     drawPresetIcon(leftButton, "tab_erase");

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <limits>
 
 #include "AudioEngine.h"
@@ -1256,6 +1257,60 @@ MainComponent::GeometryCache MainComponent::buildGeometryCache() const
 
 void MainComponent::timerCallback()
 {
+#if JUCE_LINUX || JUCE_BSD
+    // Watchdog: if the OpenGL compositing context never became ready
+    // (e.g. GLX unavailable under a pure Wayland session), fall back to
+    // the software renderer instead of leaving a black window.
+    if (!glFallbackTriggered_ && glAttachSeconds_ > 0.0 &&
+        !glContextReady_.load(std::memory_order_relaxed) &&
+        (juce::Time::getMillisecondCounterHiRes() / 1000.0 -
+         glAttachSeconds_) > 3.0) {
+        glFallbackTriggered_ = true;
+        glContext_.detach();
+        glAttachSeconds_ = 0.0;
+        juce::Logger::writeToLog(
+            "[soundtable-core] OpenGL context unavailable, falling back "
+            "to the software renderer");
+    }
+#endif
+
+    // Log (and optionally override) the platform rendering engine once
+    // the window peer exists. On Windows, JUCE 8 defaults to the
+    // Direct2D backend; SOUNDTABLE_ENGINE selects a specific engine by
+    // substring (e.g. SOUNDTABLE_ENGINE=software for A/B comparisons).
+    if (!renderingEngineLogged_) {
+        if (auto* peer = getPeer()) {
+            renderingEngineLogged_ = true;
+            const auto engines = peer->getAvailableRenderingEngines();
+            const int current = peer->getCurrentRenderingEngine();
+            const juce::String currentName =
+                (current >= 0 && current < engines.size())
+                    ? engines[current]
+                    : juce::String("unknown");
+            juce::String allNames;
+            for (int i = 0; i < engines.size(); ++i) {
+                allNames << (i > 0 ? ", " : "") << engines[i];
+            }
+            juce::Logger::writeToLog(
+                "[soundtable-core] Rendering engine: " + currentName +
+                " (available: " + allNames + ")");
+            if (const char* engineEnv = std::getenv("SOUNDTABLE_ENGINE")) {
+                const juce::String wanted(engineEnv);
+                for (int i = 0; i < engines.size(); ++i) {
+                    if (engines[i].containsIgnoreCase(wanted) &&
+                        i != current) {
+                        peer->setCurrentRenderingEngine(i);
+                        juce::Logger::writeToLog(
+                            "[soundtable-core] Rendering engine switched "
+                            "to: " +
+                            engines[i]);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
     // Keep the per-object inside-music-area flag in sync with the
     // current component bounds and object positions before running
     // any audio or visual mapping for this tick.
@@ -1855,7 +1910,21 @@ void MainComponent::timerCallback()
     updateSequencerAndPulses(graphEdges, audioEdges, globalVolumeGain,
                              nowSeconds, dt);
 
-    // Paint every frame at a capped 60 Hz so pulsating visuals and
-    // waveforms remain fluid even when the scene is otherwise idle.
-    repaintWithRateLimit();
+    // Paint at full rate only when something is actually animating:
+    // active pointer interaction, recent TUIO/OSC input, or audible
+    // engine output (moving waveforms). Central BPM ripples keep
+    // advancing even when the transport free-runs through a silent
+    // scene, so they fall into the reduced-rate path. A completely
+    // empty and silent UI does not repaint at all.
+    const bool interacting =
+        isTouchActive_ || draggedObjectId_ != 0 ||
+        (nowSeconds - lastInputActivitySeconds_) < 0.5;
+    const bool animating =
+        interacting || audioEngine_.hasAudibleOutput();
+
+    if (animating) {
+        repaintWithRateLimit();
+    } else if (!scene_.objects().empty()) {
+        repaintWithRateLimit(kIdleRepaintsPerSecond);
+    }
 }

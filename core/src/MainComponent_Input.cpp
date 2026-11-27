@@ -127,6 +127,11 @@ void MainComponent::mouseWheelMove(const juce::MouseEvent& event,
 
 void MainComponent::mouseDown(const juce::MouseEvent& event)
 {
+    // JUCE 9 reports every finger through its own MouseInputSource, so
+    // source.getIndex() identifies the pointer (0 for the mouse, one
+    // slot per finger for multi-touch).
+    const int pointerId = juce::jmax(0, event.source.getIndex());
+    beginMultiTouchPointer(pointerId, event.position);
     soundtable::ui::InteractionSystem::PointerEvent normalised{};
     normalised.position = event.position;
     normalised.isPrimary = true;
@@ -136,6 +141,20 @@ void MainComponent::mouseDown(const juce::MouseEvent& event)
     normalised.source = soundtable::ui::InteractionSystem::PointerEvent::Source::kMouse;
 
     interactionSystem_.handlePointerDown(normalised);
+
+    // If the primary pointer grabbed a module that a secondary finger
+    // was already holding, the primary gesture wins and the secondary
+    // pointer releases that module.
+    if (draggedObjectId_ != 0) {
+        for (auto it = multiTouchPointers_.begin();
+             it != multiTouchPointers_.end();) {
+            if (it->second.objectId == draggedObjectId_) {
+                it = multiTouchPointers_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
 }
 
 void MainComponent::handlePointerDown(juce::Point<float> position,
@@ -154,6 +173,13 @@ void MainComponent::handlePointerDown(juce::Point<float> position,
 
 void MainComponent::mouseDrag(const juce::MouseEvent& event)
 {
+    // Secondary pointers are handled by the multi-touch layer only.
+    const int pointerId = juce::jmax(0, event.source.getIndex());
+    if (primaryPointerId_ != pointerId) {
+        updateMultiTouchPointer(pointerId, event.position);
+        return;
+    }
+
     soundtable::ui::InteractionSystem::PointerEvent normalised{};
     normalised.position = event.position;
     normalised.isPrimary = true;
@@ -292,6 +318,14 @@ void MainComponent::updateOscillatorSustainFromEnvelope(
 
 void MainComponent::mouseUp(const juce::MouseEvent& event)
 {
+    const int pointerId = juce::jmax(0, event.source.getIndex());
+    endMultiTouchPointer(pointerId);
+
+    // Secondary pointers are handled by the multi-touch layer only.
+    if (primaryPointerId_ != pointerId) {
+        return;
+    }
+
     soundtable::ui::InteractionSystem::PointerEvent normalised{};
     normalised.position = lastPointerPosition_;
     normalised.isPrimary = true;
@@ -414,5 +448,150 @@ void MainComponent::applyControlDropMuteIfNeeded(
     } else if (module->is<soundtable::LoopModule>() ||
                module->is<soundtable::SampleplayModule>()) {
         scene_.SetModuleParameter(obj.logical_id(), "amp", 0.0F);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Multi-touch support.
+//
+// The primary pointer drives the full single-pointer gesture set (side
+// control bars, module panels, radial mode menus). Any additional pointer
+// grabs a module body and drags/rotates it independently, so several
+// modules can be manipulated at the same time, as in the original
+// Reactable instrument.
+// ---------------------------------------------------------------------------
+
+std::int64_t MainComponent::findModuleAtPosition(juce::Point<float> position) const
+{
+    const auto& objects = scene_.objects();
+    const auto boundsLocal = getLocalBounds().toFloat();
+    constexpr float radius = 30.0F;
+
+    for (const auto& [id, object] : objects) {
+        if (object.logical_id() == soundtable::MASTER_OUTPUT_ID ||
+            object.docked()) {
+            continue;
+        }
+
+        const auto centrePos = objectTableToScreen(object, boundsLocal);
+        const float dx = position.x - centrePos.x;
+        const float dy = position.y - centrePos.y;
+
+        if (dx * dx + dy * dy <= radius * radius) {
+            return id;
+        }
+    }
+
+    return 0;
+}
+
+void MainComponent::beginMultiTouchPointer(int pointerId,
+                                           juce::Point<float> position)
+{
+    if (primaryPointerId_ < 0) {
+        // The first pointer keeps the full single-pointer behaviour.
+        primaryPointerId_ = pointerId;
+        return;
+    }
+
+    const auto objectId = findModuleAtPosition(position);
+    if (objectId == 0) {
+        return;
+    }
+
+    for (const auto& [id, state] : multiTouchPointers_) {
+        if (state.objectId == objectId) {
+            // Already held by another finger.
+            return;
+        }
+    }
+
+    MultiTouchPointer state;
+    state.objectId = objectId;
+    state.lastPosition = position;
+
+    const auto& objects = scene_.objects();
+    const auto it = objects.find(objectId);
+    if (it != objects.end()) {
+        const auto boundsLocal = getLocalBounds().toFloat();
+        const auto centre = objectTableToScreen(it->second, boundsLocal);
+        state.grabOffset = position - centre;
+        state.grabAngleRadians =
+            std::atan2(state.grabOffset.y, state.grabOffset.x);
+    }
+
+    multiTouchPointers_[pointerId] = state;
+}
+
+void MainComponent::updateMultiTouchPointer(int pointerId,
+                                             juce::Point<float> position)
+{
+    const auto it = multiTouchPointers_.find(pointerId);
+    if (it == multiTouchPointers_.end()) {
+        return;
+    }
+
+    auto& state = it->second;
+    const auto& objects = scene_.objects();
+    const auto objIt = objects.find(state.objectId);
+    if (objIt == objects.end()) {
+        multiTouchPointers_.erase(it);
+        return;
+    }
+
+    auto updated = objIt->second;
+    if (updated.docked()) {
+        // Docked modules live in the dock strip and are not draggable
+        // through the multi-touch layer.
+        return;
+    }
+
+    const auto boundsLocal = getLocalBounds().toFloat();
+    const auto centre = boundsLocal.getCentre();
+    const float tableRadius =
+        0.45F * std::min(boundsLocal.getWidth(), boundsLocal.getHeight());
+
+    // Rotation: orbiting the module around its centre turns it. The
+    // angle is measured against the module position before it moves, so
+    // moving and rotating do not interfere with each other.
+    const auto moduleCentre = objectTableToScreen(updated, boundsLocal);
+    const float dxC = position.x - moduleCentre.x;
+    const float dyC = position.y - moduleCentre.y;
+    const float currentAngle = std::atan2(dyC, dxC);
+    float delta = currentAngle - state.grabAngleRadians;
+    while (delta > juce::MathConstants<float>::pi) {
+        delta -= 2.0F * juce::MathConstants<float>::pi;
+    }
+    while (delta < -juce::MathConstants<float>::pi) {
+        delta += 2.0F * juce::MathConstants<float>::pi;
+    }
+    state.grabAngleRadians = currentAngle;
+
+    const float radiusFromCentre = std::sqrt(dxC * dxC + dyC * dyC);
+    if (radiusFromCentre > 26.0F) {
+        updated.set_angle_radians(updated.angle_radians() + delta);
+    }
+
+    // Position: the module follows the finger, keeping the offset that
+    // was present when it was grabbed.
+    const float dx = (position.x - state.grabOffset.x) - centre.x;
+    const float dy = (position.y - state.grabOffset.y) - centre.y;
+    updated.set_position(juce::jlimit(-1.0F, 1.0F, dx / tableRadius),
+                         juce::jlimit(-1.0F, 1.0F, dy / tableRadius));
+
+    scene_.UpsertObject(updated);
+    state.lastPosition = position;
+    repaintWithRateLimit();
+}
+
+void MainComponent::endMultiTouchPointer(int pointerId)
+{
+    multiTouchPointers_.erase(pointerId);
+
+    if (primaryPointerId_ == pointerId) {
+        // The primary pointer is gone: the next pointer press becomes
+        // the new primary one. Fingers that are still down keep their
+        // module under multi-touch control until they lift.
+        primaryPointerId_ = -1;
     }
 }

@@ -15,6 +15,48 @@ using soundtable::ui::makeConnectionKey;
 
 namespace {
 
+// Maps a module type to the body shape used by the original Reactable
+// (taken from the original types.xml shipped with the mobile app):
+// square55, roundedsquare55, circle60, star65 or circle18.
+const char* moduleBodyShapeSprite(const soundtable::AudioModule* module)
+{
+    if (module == nullptr) {
+        return nullptr;
+    }
+
+    if (module->is<soundtable::OscillatorModule>() ||
+        module->is<soundtable::LoopModule>() ||
+        module->is<soundtable::SampleplayModule>() ||
+        module->is<soundtable::InputModule>()) {
+        return "square55";
+    }
+
+    if (module->is<soundtable::FilterModule>() ||
+        module->is<soundtable::ModulatorModule>() ||
+        module->is<soundtable::WaveShaperModule>() ||
+        module->is<soundtable::DelayModule>()) {
+        return "roundedsquare55";
+    }
+
+    if (module->is<soundtable::LfoModule>() ||
+        module->is<soundtable::SequencerModule>() ||
+        module->is<soundtable::AccelerometerModule>()) {
+        return "circle60";
+    }
+
+    if (module->is<soundtable::TempoModule>() ||
+        module->is<soundtable::TonalizerModule>() ||
+        module->is<soundtable::VolumeModule>()) {
+        return "star65";
+    }
+
+    if (module->is<soundtable::OutputModule>()) {
+        return "circle18";
+    }
+
+    return nullptr;
+}
+
 constexpr int kWaveformPoints = 512;
 constexpr float kWaveformAmplitudeScale = 15.0F;
 
@@ -32,9 +74,24 @@ struct AudioFrameState {
     const void* connectionVisualSources{nullptr};
 };
 
+// Autocorrelation period cache (see computeAudioFrameState): recomputed at
+// ~10 Hz instead of every paint frame. UI-thread only, single window.
+constexpr double kPeriodRecomputeInterval = 0.1;
+std::array<int, AudioEngine::kMaxVoices> g_cachedVoicePeriods{};
+double g_lastPeriodComputeSeconds = -1.0;
+
 AudioFrameState computeAudioFrameState(AudioEngine& audioEngine)
 {
     AudioFrameState state;
+
+    const double nowSeconds =
+        juce::Time::getMillisecondCounterHiRes() / 1000.0;
+    const bool recomputePeriods =
+        (nowSeconds - g_lastPeriodComputeSeconds) >=
+        kPeriodRecomputeInterval;
+    if (recomputePeriods) {
+        g_lastPeriodComputeSeconds = nowSeconds;
+    }
 
     auto estimateWaveformPeriod = [](const float* samples,
                                      const int numSamples) {
@@ -108,9 +165,18 @@ AudioFrameState computeAudioFrameState(AudioEngine& audioEngine)
             state.voiceRmsPost[v] = 0.0F;
         }
 
+        // The autocorrelation below is the most expensive per-frame
+        // computation in paint (O(numSamples * maxLag) per voice), yet a
+        // visual period estimate barely changes between frames. Recompute
+        // it at ~10 Hz per voice and reuse the cached value otherwise.
         if (state.voiceNormPre[v] > 0.0F) {
-            state.voicePeriodSamples[v] = estimateWaveformPeriod(
-                state.voiceWaveformsPre[v], kWaveformPoints);
+            if (recomputePeriods) {
+                g_cachedVoicePeriods[static_cast<std::size_t>(v)] =
+                    estimateWaveformPeriod(state.voiceWaveformsPre[v],
+                                           kWaveformPoints);
+            }
+            state.voicePeriodSamples[v] =
+                g_cachedVoicePeriods[static_cast<std::size_t>(v)];
         } else {
             state.voicePeriodSamples[v] = 0;
         }
@@ -1561,312 +1627,6 @@ void MainComponent::paint(juce::Graphics& g)
     // Sequencer widgets anchored to table objects.
     paintSequencerOverlays(g, bounds, centre);
 
-    // ---------------------------------------------------------------------
-    // Dock bar: stacked modules that are marked as docked in the .rtp.
-    // These modules live outside the main musical surface but remain
-    // visible and accessible in a dedicated side strip.
-    // ---------------------------------------------------------------------
-    std::vector<std::pair<std::int64_t, const soundtable::ObjectInstance*>>
-        dockedObjects;
-    dockedObjects.reserve(objects.size());
-    for (const auto& [id, obj] : objects) {
-        if (obj.docked()) {
-            dockedObjects.emplace_back(id, &obj);
-        }
-    }
-
-    if (!dockedObjects.empty()) {
-        auto getDockBodyColourForObject = [&modules](
-                                                       const soundtable::ObjectInstance& obj,
-                                                       const bool isMuted) {
-            juce::Colour activeBase =
-                juce::Colour::fromRGB(0x20, 0x90, 0xFF);
-
-            const auto it = modules.find(obj.logical_id());
-            if (it != modules.end() && it->second != nullptr) {
-                activeBase = colourFromArgb(it->second->colour_argb());
-            }
-
-            // Force a fully opaque fill for the node body so that the
-            // circular base is always visible even if the underlying
-            // ARGB colour coming from the patch carries a low alpha.
-            activeBase = activeBase.withAlpha(1.0F);
-
-            // Ensure very dark modules (e.g. black LFO/FX blocks) remain
-            // distinguishable against the mostly black background and dock
-            // panel by enforcing a minimum brightness for the rendered node
-            // body, while preserving hue as much as possible.
-            const float brightness = activeBase.getBrightness();
-            if (brightness < 0.12F) {
-                activeBase = activeBase.brighter(0.5F);
-            }
-
-            if (isMuted) {
-                return activeBase.darker(1.5F).withMultipliedAlpha(0.8F);
-            }
-
-            return activeBase;
-        };
-        auto dockBounds = bounds;
-        const float dockWidth = calculateDockWidth(dockBounds.getWidth());
-        juce::Rectangle<float> dockArea =
-            dockBounds.removeFromRight(dockWidth);
-
-        // Background panel and static title: use cached image to
-        // avoid redrawing the rounded rectangle and text every
-        // frame.
-        renderDockBackgroundIfNeeded(dockArea.toNearestInt());
-        if (!dockBackgroundCache_.isNull()) {
-            g.drawImageAt(dockBackgroundCache_,
-                          static_cast<int>(dockArea.getX()),
-                          static_cast<int>(dockArea.getY()));
-        }
-
-        const float titleHeight = 24.0F;
-        dockArea.removeFromTop(titleHeight);
-
-        if (!dockedObjects.empty()) {
-            std::sort(dockedObjects.begin(), dockedObjects.end(),
-                      [](const auto& a, const auto& b) {
-                          return a.first < b.first;
-                      });
-
-            const float availableHeight = dockArea.getHeight();
-            const float nodeRadiusDock = 18.0F;
-            const float verticalPadding = 12.0F;
-            const float slotHeight =
-                nodeRadiusDock * 2.0F + verticalPadding;
-            const float contentHeight =
-                slotHeight * static_cast<float>(dockedObjects.size());
-
-            const float minOffset =
-                (contentHeight > availableHeight)
-                    ? (availableHeight - contentHeight)
-                    : 0.0F;
-            dockScrollOffset_ = juce::jlimit(minOffset, 0.0F,
-                                             dockScrollOffset_);
-
-            const float baseY = dockArea.getY() + dockScrollOffset_;
-
-            for (std::size_t dockIndex = 0; dockIndex < dockedObjects.size(); ++dockIndex) {
-                const auto id = dockedObjects[dockIndex].first;
-                const auto* obj = dockedObjects[dockIndex].second;
-
-                const float cy = baseY +
-                                 (static_cast<float>(dockIndex) + 0.5F) *
-                                     slotHeight;
-                const float cx = dockArea.getX() +
-                                 dockArea.getWidth() * 0.5F;
-
-                // Skip items that are far outside the visible dock area.
-                if (cy + nodeRadiusDock < dockArea.getY() ||
-                    cy - nodeRadiusDock > dockArea.getBottom()) {
-                    continue;
-                }
-
-                // Dock capsules reuse the same body colour logic as
-                // modules on the table: derive mute from the
-                // implicit module -> Output (MASTER_OUTPUT_ID)
-                // connection.
-                bool isBodyMuted = false;
-                for (const auto& conn : scene_.connections()) {
-                    if (conn.from_module_id != obj->logical_id() ||
-                        conn.to_module_id != soundtable::MASTER_OUTPUT_ID) {
-                        continue;
-                    }
-
-                    const std::string key = makeConnectionKey(conn);
-                    if (mutedConnections_.find(key) !=
-                        mutedConnections_.end()) {
-                        isBodyMuted = true;
-                        break;
-                    }
-                }
-
-                const auto bodyColour =
-                    getDockBodyColourForObject(*obj, isBodyMuted);
-
-                g.setColour(bodyColour);
-                g.fillEllipse(cx - nodeRadiusDock, cy - nodeRadiusDock,
-                              nodeRadiusDock * 2.0F,
-                              nodeRadiusDock * 2.0F);
-
-                // Outline in the dock to make the circular capsule
-                // clear against the dock background.
-                const float outlineThickness = 2.0F;
-                const float outlineInset = outlineThickness * 0.5F;
-                const juce::Colour outlineColour =
-                    (bodyColour.getBrightness() > 0.6F
-                         ? juce::Colours::black.withAlpha(0.9F)
-                         : juce::Colours::white.withAlpha(0.9F));
-                g.setColour(outlineColour);
-                g.drawEllipse(cx - nodeRadiusDock + outlineInset,
-                              cy - nodeRadiusDock + outlineInset,
-                              nodeRadiusDock * 2.0F - outlineThickness,
-                              nodeRadiusDock * 2.0F - outlineThickness,
-                              outlineThickness);
-
-                const soundtable::AudioModule* moduleForObject = nullptr;
-                if (const auto moduleEntryIt = modules.find(
-                        obj->logical_id());
-                    moduleEntryIt != modules.end()) {
-                    moduleForObject = moduleEntryIt->second.get();
-                }
-
-                std::string iconId;
-                if (moduleForObject != nullptr) {
-                    iconId = moduleForObject->icon_id();
-                }
-
-                const float iconSize = nodeRadiusDock * 1.4F;
-                const juce::Rectangle<float> iconBounds(
-                    cx - iconSize * 0.5F, cy - iconSize * 0.5F, iconSize,
-                    iconSize);
-
-                bool drewAtlasIcon = false;
-                if (atlasLoaded_ && !iconId.empty()) {
-                    const auto spriteIt = atlasSprites_.find(iconId);
-                    if (spriteIt != atlasSprites_.end() &&
-                        atlasImage_.isValid()) {
-                        // Dynamically tint the icon based on the background
-                        // brightness.
-                        const float brightness = bodyColour.getBrightness();
-                        const juce::Colour iconTint =
-                            brightness > 0.6F
-                                ? juce::Colour::fromRGB(0x20, 0x20, 0x20)
-                                : juce::Colours::white;
-                        g.setColour(iconTint.withAlpha(0.9F));
-
-                        const int destX =
-                            juce::roundToInt(iconBounds.getX());
-                        const int destY =
-                            juce::roundToInt(iconBounds.getY());
-                        const int destW =
-                            juce::roundToInt(iconBounds.getWidth());
-                        const int destH =
-                            juce::roundToInt(iconBounds.getHeight());
-
-                        auto iconImage =
-                            getCachedAtlasIcon(iconId, destW, destH);
-                        if (iconImage.isValid()) {
-                            g.drawImageAt(iconImage, destX, destY);
-                            drewAtlasIcon = true;
-                        } else {
-                            const auto& src = spriteIt->second.bounds;
-                            g.drawImage(atlasImage_, destX, destY, destW,
-                                        destH, src.getX(), src.getY(),
-                                        src.getWidth(), src.getHeight());
-                            drewAtlasIcon = true;
-                        }
-                    }
-                }
-
-                if (!drewAtlasIcon) {
-                    // Fallback: reuse simple procedural icons; no text in
-                    // the dock to keep it clean.
-                    const float iconRadius = nodeRadiusDock * 0.7F;
-                    const float left = cx - iconRadius;
-                    const float right = cx + iconRadius;
-                    const float top = cy - iconRadius * 0.5F;
-                    const float midY = cy;
-                    const float bottom = cy + iconRadius * 0.5F;
-
-                    // Dynamically tint based on brightness.
-                    const float brightness = bodyColour.getBrightness();
-                    const juce::Colour iconTint =
-                        brightness > 0.6F
-                            ? juce::Colour::fromRGB(0x20, 0x20, 0x20)
-                            : juce::Colours::white;
-                    g.setColour(iconTint.withAlpha(0.9F));
-
-                    const bool isOscillatorIconDock =
-                        (iconId == "oscillator" ||
-                         iconId.rfind("oscillator_", 0) == 0);
-
-                    if (isOscillatorIconDock) {
-                        juce::Path wave;
-                        const int segments = 20;
-                        for (int i = 0; i <= segments; ++i) {
-                            const float t = static_cast<float>(i) /
-                                            static_cast<float>(segments);
-                            const float x = juce::jmap(
-                                t, 0.0F, 1.0F, left, right);
-                            const float s = std::sin(
-                                t * juce::MathConstants<float>::twoPi);
-                            const float y =
-                                midY - s * iconRadius * 0.4F;
-                            if (i == 0) {
-                                wave.startNewSubPath(x, y);
-                            } else {
-                                wave.lineTo(x, y);
-                            }
-                        }
-                        g.strokePath(wave, juce::PathStrokeType(1.4F));
-                    } else if (iconId == "filter") {
-                        juce::Path curve;
-                        curve.startNewSubPath(left, bottom);
-                        curve.quadraticTo({cx, top}, {right, midY});
-                        g.strokePath(curve, juce::PathStrokeType(1.4F));
-                    } else if (iconId == "effect") {
-                        const float r = iconRadius * 0.6F;
-                        g.drawEllipse(cx - r, cy - r, r * 2.0F, r * 2.0F,
-                                      1.4F);
-                    }
-                }
-
-#if !defined(NDEBUG)
-                // Debug overlay in dock: show the module id to the
-                // right of the dock bubble to help visual inspection
-                // of colours and mapping relative to the ids in the
-                // .rtp.
-                {
-                    const juce::String debugId(obj->logical_id());
-                    const float debugMargin = 6.0F;
-                    const float debugWidth = 60.0F;
-                    const float debugHeight = 14.0F;
-                    juce::Rectangle<float> debugBounds(
-                        cx + nodeRadiusDock + debugMargin,
-                        cy - debugHeight * 0.5F,
-                        debugWidth,
-                        debugHeight);
-
-                    g.setColour(juce::Colours::white.withAlpha(0.8F));
-                    g.setFont(10.0F);
-                    g.drawText(debugId, debugBounds,
-                               juce::Justification::centredLeft, false);
-                }
-#endif
-
-                // Tempo controller in dock: mirror the same BPM label
-                // used on the main surface so that rotating the docked
-                // Tempo tangible still reveals the current session tempo.
-                if (moduleForObject != nullptr && bpmLabelAlpha > 0.0) {
-                    const auto* tempoModule =
-                        dynamic_cast<const soundtable::TempoModule*>(
-                            moduleForObject);
-                    if (tempoModule != nullptr) {
-                        const int bpmInt = static_cast<int>(
-                            std::round(bpm_));
-                        juce::String bpmText(bpmInt);
-
-                        const float margin = 3.0F;
-                        juce::Rectangle<float> bpmBounds(
-                            cx - nodeRadiusDock,
-                            cy - nodeRadiusDock - 14.0F - margin,
-                            nodeRadiusDock * 2.0F, 14.0F);
-
-                        const float alpha =
-                            static_cast<float>(bpmLabelAlpha);
-                        g.setColour(juce::Colours::white.withAlpha(
-                            0.9F * alpha));
-                        g.setFont(12.0F);
-                        g.drawText(bpmText, bpmBounds,
-                                   juce::Justification::topLeft, false);
-                    }
-                }
-            }
-        }
-    }
 
     // OSC/TUIO indicator HUD on the top-right, left of the dock.
     paintDockAndHud(g, bounds, dockAreaUi, bpmLabelAlpha);
@@ -2143,6 +1903,87 @@ void MainComponent::paintModuleConnections(
     audioFrame.moduleVoiceIndex = &moduleVoiceIndex_;
     audioFrame.connectionVisualSources = &connectionVisualSources_;
 
+    // Original Reactable style: a connection leaving a Sequencer is
+    // drawn as a row of perpendicular bars ("ladder") between the two
+    // modules. A red cube travels along that ladder showing the note
+    // that is currently being sent; its sideways offset encodes the
+    // pitch (higher notes sit further to one side).
+    auto drawSequencerConnectionBand =
+        [&](const juce::Point<float>& start,
+            const juce::Point<float>& end,
+            const juce::Colour& colour,
+            const float pitchNorm) {
+            const juce::Point<float> delta = end - start;
+            const float fullLength =
+                std::sqrt(delta.x * delta.x + delta.y * delta.y);
+            if (fullLength <= 1.0F) {
+                return;
+            }
+            const juce::Point<float> tangent{delta.x / fullLength,
+                                             delta.y / fullLength};
+            const juce::Point<float> normal{-tangent.y, tangent.x};
+
+            // The ladder spans between the module edges, not their centres.
+            const float trim = juce::jmin(38.0F, fullLength * 0.2F);
+            const juce::Point<float> bandStart = start + tangent * trim;
+            const float length = fullLength - trim * 2.0F;
+            if (length <= 4.0F) {
+                return;
+            }
+
+            const float halfWidth = 17.0F;
+            const float barSpacing = 8.0F;
+
+            const auto pointAt = [&](float along, float across) {
+                return juce::Point<float>(
+                    bandStart.x + tangent.x * along + normal.x * across,
+                    bandStart.y + tangent.y * along + normal.y * across);
+            };
+
+            // The bars move slowly towards the target, so the ladder
+            // itself feels alive even between notes.
+            const float speed = 6.0F;  // px per second
+            float phase = std::fmod(
+                static_cast<float>(connectionFlowPhase_) * speed,
+                barSpacing);
+            if (phase < 0.0F) {
+                phase += barSpacing;
+            }
+
+            // Ladder: perpendicular bars across the connection.
+            g.setColour(colour.withAlpha(0.85F));
+            juce::Path bars;
+            for (float d = phase - barSpacing; d < length; d += barSpacing) {
+                if (d < 0.0F) {
+                    continue;
+                }
+                bars.startNewSubPath(pointAt(d, -halfWidth));
+                bars.lineTo(pointAt(d, halfWidth));
+            }
+            g.strokePath(bars, juce::PathStrokeType(1.6F));
+
+            // Red cube showing the current note. It travels along the
+            // ladder and slides sideways according to the note pitch.
+            const float cubeSize = 9.0F;
+            const float travel = std::fmod(
+                static_cast<float>(connectionFlowPhase_) * 90.0F, length);
+            const float sideways = (pitchNorm - 0.5F) * 2.0F * halfWidth * 0.75F;
+
+            const auto cubeCentre = pointAt(travel, sideways);
+            juce::Path cube;
+            cube.addRectangle(-cubeSize * 0.5F, -cubeSize * 0.5F, cubeSize,
+                              cubeSize);
+            g.setColour(juce::Colour(0xFFD24A4A));
+            g.fillPath(cube, juce::AffineTransform::rotation(
+                                 std::atan2(tangent.y, tangent.x))
+                                 .translated(cubeCentre.x, cubeCentre.y));
+            g.setColour(juce::Colours::white.withAlpha(0.85F));
+            g.strokePath(cube, juce::PathStrokeType(1.0F),
+                         juce::AffineTransform::rotation(
+                             std::atan2(tangent.y, tangent.x))
+                             .translated(cubeCentre.x, cubeCentre.y));
+        };
+
     for (const auto& derivedState : visualFrame->connectionDerived) {
         if (derivedState.connection == nullptr) {
             continue;
@@ -2208,6 +2049,9 @@ void MainComponent::paintModuleConnections(
             (fromModulePtr != nullptr &&
              fromModulePtr->type() ==
                  soundtable::ModuleType::kGenerator);
+        const bool fromIsSequencer =
+            (fromModulePtr != nullptr &&
+             fromModulePtr->is<soundtable::SequencerModule>());
 
         const juce::Colour activeColour =
             isConnectionMarkedForCut
@@ -2623,6 +2467,31 @@ void MainComponent::paintModuleConnections(
                 g.drawLine(juce::Line<float>(p1, p2), thickness);
             }
         } else {
+            // Sequencer connections use the original ladder of bars
+            // instead of a waveform or plain line.
+            if (fromIsSequencer) {
+                float pitchNorm = 0.5F;
+                if (const auto* sequencer =
+                        dynamic_cast<const soundtable::SequencerModule*>(
+                            fromModulePtr)) {
+                    const auto& preset =
+                        sequencer->preset(sequencer->current_preset());
+                    const auto stepIndex = static_cast<std::size_t>(
+                        juce::jlimit(0,
+                                     static_cast<int>(
+                                         soundtable::SequencerPreset::kNumSteps) - 1,
+                                     sequencerStep_));
+                    const auto& step = preset.steps[stepIndex];
+                    // MIDI notes are mapped to 0..1 (C1..C7 range).
+                    pitchNorm = juce::jlimit(
+                        0.0F, 1.0F,
+                        static_cast<float>(step.pitch - 24) / 84.0F);
+                }
+
+                drawSequencerConnectionBand(p1, p2, activeColour, pitchNorm);
+                continue;
+            }
+
             bool drewWave = false;
 
             if (audioConn) {
@@ -2688,11 +2557,20 @@ void MainComponent::paintCentralPulses(juce::Graphics& g,
 {
     juce::ignoreUnused(bounds);
 
-    // Central node: fixed dot + ripples (already BPM-synchronised).
-    // Colour and mute state are driven by the Reactable Output tangible
-    // (type=Output) when available.
-    const float baseRadius = 6.0F;
+    // Central node: the original Reactable draws the master/output hub
+    // as a large disc with a bright ring around it, plus the small
+    // centre dot and the BPM-synchronised ripples.
     const float masterAlpha = masterMuted_ ? 0.4F : 1.0F;
+
+    const float hubRadius = 52.0F;
+    g.setColour(masterColour_.withAlpha(masterAlpha));
+    g.fillEllipse(centre.x - hubRadius, centre.y - hubRadius,
+                  hubRadius * 2.0F, hubRadius * 2.0F);
+    g.setColour(juce::Colours::white.withAlpha(0.85F * masterAlpha));
+    g.drawEllipse(centre.x - hubRadius, centre.y - hubRadius,
+                  hubRadius * 2.0F, hubRadius * 2.0F, 3.0F);
+
+    const float baseRadius = 6.0F;
     g.setColour(masterColour_.withAlpha(masterAlpha));
     g.fillEllipse(centre.x - baseRadius, centre.y - baseRadius,
                   baseRadius * 2.0F, baseRadius * 2.0F);
@@ -2829,8 +2707,6 @@ void MainComponent::paintObjectsAndPanels(
                                                            cx, cy));
         }
 
-        paintNodeBodyAndOutline(g, cx, cy, nodeRadius, bodyColour);
-
         // Side controls: left = curved bar (semi-arc) for Freq,
         // right = curved bar (semi-arc) for Gain, both hugging the
         // left/right side of the node. Slightly offset from the
@@ -2842,6 +2718,59 @@ void MainComponent::paintObjectsAndPanels(
             moduleEntryIt != modules.end()) {
             moduleForObject = moduleEntryIt->second.get();
         }
+
+        // Smoothed rotation: the original eases the tangible rotation
+        // instead of snapping to it.
+        float visualAngle = object.angle_radians();
+        {
+            const double nowSeconds =
+                juce::Time::getMillisecondCounterHiRes() / 1000.0;
+            double angleDt = nowSeconds - lastAngleUpdateSeconds_;
+            if (angleDt <= 0.0 || angleDt > 0.5) {
+                angleDt = 1.0 / 60.0;
+            }
+            lastAngleUpdateSeconds_ = nowSeconds;
+
+            auto& displayed = displayedAngles_[object.tracking_id()];
+            if (std::abs(displayed) < 1.0e-6F &&
+                std::abs(visualAngle) < 1.0e-6F) {
+                displayed = visualAngle;
+            } else {
+                float delta = visualAngle - displayed;
+                while (delta > juce::MathConstants<float>::pi) {
+                    delta -= 2.0F * juce::MathConstants<float>::pi;
+                }
+                while (delta < -juce::MathConstants<float>::pi) {
+                    delta += 2.0F * juce::MathConstants<float>::pi;
+                }
+                const float ease = 1.0F - std::exp(
+                    static_cast<float>(-angleDt * 12.0));
+                displayed += delta * ease;
+                visualAngle = displayed;
+            }
+        }
+
+        // Elastic "ScaledTurn" response when the module fires a note
+        // (original global.ani: ScaledTurn / EaseInElastic).
+        float bodyScale = 1.0F;
+        {
+            const auto voiceIt = moduleVoiceIndex_.find(object.logical_id());
+            if (voiceIt != moduleVoiceIndex_.end()) {
+                const double age = audioEngine_.secondsSinceVoiceTrigger(
+                    voiceIt->second);
+                if (age >= 0.0 && age < 0.6) {
+                    const float t = static_cast<float>(age / 0.35);
+                    bodyScale = 1.0F + 0.16F * std::exp(-5.0F * t) *
+                                         std::sin(13.0F * t);
+                }
+            }
+        }
+
+        // Module body (original shape sprite tinted with the module
+        // colour) is painted before the side controls so that the arcs
+        // stay on top of it.
+        paintNodeBodyAndOutline(g, cx, cy, nodeRadius, bodyColour,
+                                 moduleForObject, visualAngle, bodyScale);
 
         const bool isTempoModule =
             (moduleForObject != nullptr &&
@@ -2945,7 +2874,8 @@ void MainComponent::paintObjectsAndPanels(
                               showGainControl);
 
         paintNodeIconAndModeButton(g, object, moduleForObject, cx, cy,
-                                   nodeRadius, bodyColour);
+                                   nodeRadius, bodyColour, visualAngle,
+                                   bodyScale);
 
         paintNodeModeOverlayAndIcons(g,
                                      object,
@@ -3048,8 +2978,33 @@ void MainComponent::paintNodeBodyAndOutline(juce::Graphics& g,
                                             float cx,
                                             float cy,
                                             float nodeRadius,
-                                            juce::Colour bodyColour)
+                                            juce::Colour bodyColour,
+                                            const soundtable::AudioModule* module,
+                                            float visualAngleRadians,
+                                            float bodyScale)
 {
+    // Original Reactable style: the module body is the shape sprite from
+    // the atlas (square, rounded square, circle or star, depending on the
+    // module type) tinted with the module colour, instead of a plain
+    // circle. The mapping comes from the original types.xml.
+    const char* shapeSprite = moduleBodyShapeSprite(module);
+    if (shapeSprite != nullptr && atlasLoaded_) {
+        const int destSize = juce::roundToInt(nodeRadius * 2.0F * bodyScale);
+        const auto bodyImage = getTintedAtlasIcon(shapeSprite, destSize,
+                                                  destSize, bodyColour);
+        if (bodyImage.isValid()) {
+            // The tangible rotation turns the body, as in the original.
+            juce::Graphics::ScopedSaveState bodyState(g);
+            if (std::abs(visualAngleRadians) > 1.0e-4F) {
+                g.addTransform(juce::AffineTransform::rotation(
+                    visualAngleRadians, cx, cy));
+            }
+            g.drawImageAt(bodyImage, juce::roundToInt(cx - destSize * 0.5F),
+                          juce::roundToInt(cy - destSize * 0.5F));
+            return;
+        }
+    }
+
     g.setColour(bodyColour);
     g.fillEllipse(cx - nodeRadius, cy - nodeRadius, nodeRadius * 2.0F,
                   nodeRadius * 2.0F);
@@ -3213,7 +3168,8 @@ void MainComponent::paintDelayNoteOverlay(
         return;
     }
 
-    auto iconImage = getCachedAtlasIcon(iconId, destSize, destSize);
+    auto iconImage = getTintedAtlasIcon(iconId, destSize, destSize,
+                                        juce::Colours::white);
     if (!iconImage.isValid()) {
         // Fallback when the specific icon cannot be resolved.
         g.setColour(juce::Colours::white.withAlpha(0.9F * a));
@@ -3224,8 +3180,9 @@ void MainComponent::paintDelayNoteOverlay(
     const int destX = juce::roundToInt(iconBounds.getX());
     const int destY = juce::roundToInt(iconBounds.getY());
 
-    g.setColour(juce::Colours::white.withAlpha(0.9F * a));
+    g.setOpacity(0.9F * a);
     g.drawImageAt(iconImage, destX, destY);
+    g.setOpacity(1.0F);
 }
 
 void MainComponent::paintNodeSideControls(
@@ -4015,14 +3972,15 @@ void MainComponent::paintNodeModulePanel(
         const int destSize = static_cast<int>(
             std::floor(tabBounds.getHeight()));
         if (destSize > 0 && atlasLoaded_) {
-            auto iconImage = getCachedAtlasIcon(
-                iconId.toStdString(), destSize, destSize);
+            auto iconImage = getTintedAtlasIcon(
+                iconId.toStdString(), destSize, destSize,
+                juce::Colours::white);
             if (iconImage.isValid()) {
                 const int destX = juce::roundToInt(tabBounds.getX());
                 const int destY = juce::roundToInt(tabBounds.getY());
-                g.setColour(juce::Colours::white.withAlpha(
-                    isActive ? 0.95F : 0.85F));
+                g.setOpacity(isActive ? 0.95F : 0.85F);
                 g.drawImageAt(iconImage, destX, destY);
+                g.setOpacity(1.0F);
             }
         }
     };
@@ -4069,7 +4027,8 @@ void MainComponent::paintNodeModulePanel(
         if (envModule != nullptr) {
             auto getIcon = [this](const std::string& iconId,
                                   int width, int height) {
-                return getCachedAtlasIcon(iconId, width, height);
+                return getTintedAtlasIcon(iconId, width, height,
+                                          juce::Colours::white);
             };
 
             paintModuleEnvelopeView(
@@ -4231,14 +4190,16 @@ void MainComponent::paintNodeIconAndModeButton(
     float cx,
     float cy,
     float nodeRadius,
-    juce::Colour bodyColour)
+    juce::Colour bodyColour,
+    float visualAngleRadians,
+    float bodyScale)
 {
     std::string iconId;
     if (moduleForObject != nullptr) {
         iconId = moduleForObject->icon_id();
     }
 
-    const float iconSize = nodeRadius * 1.4F;
+    const float iconSize = nodeRadius * 1.4F * bodyScale;
     const juce::Rectangle<float> iconBounds(cx - iconSize * 0.5F,
                                             cy - iconSize * 0.5F,
                                             iconSize, iconSize);
@@ -4247,13 +4208,8 @@ void MainComponent::paintNodeIconAndModeButton(
     if (atlasLoaded_ && !iconId.empty()) {
         const auto spriteIt = atlasSprites_.find(iconId);
         if (spriteIt != atlasSprites_.end() && atlasImage_.isValid()) {
-            const auto& src = spriteIt->second.bounds;
-
-            const float brightness = bodyColour.getBrightness();
-            const juce::Colour iconTint =
-                brightness > 0.6F
-                    ? juce::Colour::fromRGB(0x20, 0x20, 0x20)
-                    : juce::Colours::white;
+            // Original Reactable: module icons are always white.
+            const juce::Colour iconTint = juce::Colours::white;
             g.setColour(iconTint.withAlpha(0.9F));
 
             const int destX = juce::roundToInt(iconBounds.getX());
@@ -4261,22 +4217,24 @@ void MainComponent::paintNodeIconAndModeButton(
             const int destW = juce::roundToInt(iconBounds.getWidth());
             const int destH = juce::roundToInt(iconBounds.getHeight());
 
-            const bool isTempoIcon =
-                (moduleForObject != nullptr &&
-                 moduleForObject->is<soundtable::TempoModule>());
-            if (isTempoIcon) {
-                juce::Graphics::ScopedSaveState tempoIconState(g);
-                g.addTransform(juce::AffineTransform::rotation(
-                    -object.angle_radians(), cx, cy));
-                g.drawImage(atlasImage_, destX, destY, destW, destH,
-                            src.getX(), src.getY(), src.getWidth(),
-                            src.getHeight());
-            } else {
-                g.drawImage(atlasImage_, destX, destY, destW, destH,
-                            src.getX(), src.getY(), src.getWidth(),
-                            src.getHeight());
+            // Use the prescaled icon cache instead of resampling the
+            // full-size atlas for every node on every frame.
+            auto cachedIcon = getTintedAtlasIcon(iconId, destW, destH,
+                                                 iconTint);
+            if (cachedIcon.isValid()) {
+                const bool isTempoIcon =
+                    (moduleForObject != nullptr &&
+                     moduleForObject->is<soundtable::TempoModule>());
+                if (isTempoIcon || std::abs(visualAngleRadians) > 1.0e-4F) {
+                    juce::Graphics::ScopedSaveState tempoIconState(g);
+                    g.addTransform(juce::AffineTransform::rotation(
+                        visualAngleRadians, cx, cy));
+                    g.drawImageAt(cachedIcon, destX, destY);
+                } else {
+                    g.drawImageAt(cachedIcon, destX, destY);
+                }
+                drewAtlasIcon = true;
             }
-            drewAtlasIcon = true;
         }
     }
 
@@ -4288,11 +4246,7 @@ void MainComponent::paintNodeIconAndModeButton(
         const float midY = cy;
         const float bottom = cy + iconRadius * 0.5F;
 
-        const float proceduralBrightness = bodyColour.getBrightness();
-        const juce::Colour iconTint =
-            proceduralBrightness > 0.6F
-                ? juce::Colour::fromRGB(0x20, 0x20, 0x20)
-                : juce::Colours::white;
+        const juce::Colour iconTint = juce::Colours::white;
         g.setColour(iconTint.withAlpha(0.9F));
 
         const bool isOscillatorIcon =
@@ -4407,14 +4361,16 @@ void MainComponent::paintNodeIconAndModeButton(
                 buttonBounds.getCentreY() -
                 static_cast<float>(destH) * 0.5F);
 
-            auto iconImage = getCachedAtlasIcon(modeIconId, destW, destH);
+            auto iconImage = getTintedAtlasIcon(modeIconId, destW, destH,
+                                                juce::Colours::white);
             if (iconImage.isValid()) {
                 float dragProgress =
                     isMenuVisible ? 1.0F : modeDragProgress_;
                 dragProgress = juce::jlimit(0.0F, 1.0F, dragProgress);
                 const float iconAlpha = 0.95F - 0.35F * dragProgress;
-                g.setColour(juce::Colours::white.withAlpha(iconAlpha));
+                g.setOpacity(iconAlpha);
                 g.drawImageAt(iconImage, destX, destY);
+                g.setOpacity(1.0F);
             }
         }
     }
@@ -4505,15 +4461,16 @@ void MainComponent::paintNodeModeOverlayAndIcons(
 
         if (!modes[static_cast<std::size_t>(i)].icon_id.empty() &&
             atlasLoaded_ && atlasImage_.isValid()) {
-            auto iconImage = getCachedAtlasIcon(
+            auto iconImage = getTintedAtlasIcon(
                 modes[static_cast<std::size_t>(i)].icon_id,
                 iconSize,
-                iconSize);
+                iconSize,
+                juce::Colours::white);
             if (iconImage.isValid()) {
                 const float alpha = isActive ? 1.0F : 0.8F;
-                g.setColour(
-                    juce::Colours::white.withAlpha(alpha));
+                g.setOpacity(alpha);
                 g.drawImageAt(iconImage, destX, destY);
+                g.setOpacity(1.0F);
             }
         }
     }
@@ -4855,6 +4812,97 @@ void MainComponent::paintDockAndHud(
     const juce::Rectangle<float>& dockAreaUi,
     const double bpmLabelAlpha)
 {
+    // ------------------------------------------------------------------
+    // Module palette: the "+" button in the dock opens the list of cube
+    // types (original types.xml). Clicking a type adds that cube to the
+    // table.
+    // ------------------------------------------------------------------
+    {
+        auto dockButtonArea = dockAreaUi;
+        const float buttonSize = juce::jmin(34.0F, dockButtonArea.getWidth() - 12.0F);
+        const juce::Rectangle<float> addButton(
+            dockButtonArea.getCentreX() - buttonSize * 0.5F,
+            dockButtonArea.getBottom() - buttonSize - 8.0F,
+            buttonSize,
+            buttonSize);
+        moduleAddButtonBounds_ = addButton;
+
+        g.setColour(modulePaletteOpen_ ? juce::Colour(0xFF2090FF)
+                                        : juce::Colour(0xFF303038));
+        g.fillRoundedRectangle(addButton, 6.0F);
+        g.setColour(juce::Colours::white.withAlpha(0.9F));
+        g.setFont(juce::Font(20.0F));
+        g.drawText("+", addButton, juce::Justification::centred, false);
+    }
+
+    if (modulePaletteOpen_ && !modulePalette_.empty()) {
+        constexpr int kColumns = 3;
+        constexpr float kCell = 58.0F;
+        constexpr float kLabel = 14.0F;
+        constexpr float kPadding = 8.0F;
+
+        const auto rows = static_cast<int>(
+            (modulePalette_.size() + kColumns - 1) / kColumns);
+        const auto paletteWidth = kColumns * kCell + kPadding * 2.0F;
+        const auto paletteHeight = rows * kCell + kLabel + kPadding * 2.0F;
+
+        const juce::Rectangle<float> paletteBounds(
+            dockAreaUi.getX() - paletteWidth - 12.0F,
+            dockAreaUi.getY() + 40.0F,
+            paletteWidth,
+            paletteHeight);
+        modulePaletteBounds_ = paletteBounds;
+
+        g.setColour(juce::Colour(0xE0202028));
+        g.fillRoundedRectangle(paletteBounds, 8.0F);
+        g.setColour(juce::Colour(0xFF505058));
+        g.drawRoundedRectangle(paletteBounds, 8.0F, 1.0F);
+
+        g.setFont(juce::Font(11.0F));
+        g.setColour(juce::Colours::white.withAlpha(0.8F));
+        auto titleBounds = paletteBounds;
+        g.drawText("Add cube", titleBounds.removeFromTop(kLabel),
+                   juce::Justification::centredLeft, false);
+
+        for (std::size_t i = 0; i < modulePalette_.size(); ++i) {
+            const auto& entry = modulePalette_[i];
+            const auto cell = getModulePaletteCellBounds(i);
+            if (cell.isEmpty()) {
+                continue;
+            }
+
+            const auto bodySize = juce::roundToInt(cell.getWidth() - 22.0F);
+            const auto bodyImage = getTintedAtlasIcon(
+                entry.shape.toStdString(), bodySize, bodySize, entry.colour);
+
+            if (bodyImage.isValid()) {
+                g.drawImageAt(bodyImage,
+                              juce::roundToInt(cell.getCentreX() - bodySize * 0.5F),
+                              juce::roundToInt(cell.getCentreY() - bodySize * 0.5F));
+            } else {
+                g.setColour(entry.colour);
+                g.fillEllipse(cell.getCentreX() - bodySize * 0.5F,
+                              cell.getCentreY() - bodySize * 0.5F,
+                              bodySize, bodySize);
+            }
+
+            if (!entry.iconId.isEmpty()) {
+                const auto iconSize = juce::roundToInt(bodySize * 0.55F);
+                const auto iconImage = getTintedAtlasIcon(
+                    entry.iconId.toStdString(), iconSize, iconSize,
+                    juce::Colours::white);
+                if (iconImage.isValid()) {
+                    g.drawImageAt(
+                        iconImage,
+                        juce::roundToInt(cell.getCentreX() - iconSize * 0.5F),
+                        juce::roundToInt(cell.getCentreY() - iconSize * 0.5F));
+                }
+            }
+        }
+    } else {
+        modulePaletteBounds_ = {};
+    }
+
     const auto& objects = scene_.objects();
     const auto& modules = scene_.modules();
 
@@ -5021,13 +5069,8 @@ void MainComponent::paintDockAndHud(
                     const auto spriteIt = atlasSprites_.find(iconId);
                     if (spriteIt != atlasSprites_.end() &&
                         atlasImage_.isValid()) {
-                        // Dynamically tint the icon based on the background
-                        // brightness.
-                        const float brightness = bodyColour.getBrightness();
-                        const juce::Colour iconTint =
-                            brightness > 0.6F
-                                ? juce::Colour::fromRGB(0x20, 0x20, 0x20)
-                                : juce::Colours::white;
+                        // Original Reactable: module icons are always white.
+                        const juce::Colour iconTint = juce::Colours::white;
                         g.setColour(iconTint.withAlpha(0.9F));
 
                         const int destX =
@@ -5039,10 +5082,12 @@ void MainComponent::paintDockAndHud(
                         const int destH =
                             juce::roundToInt(iconBounds.getHeight());
 
-                        auto iconImage =
-                            getCachedAtlasIcon(iconId, destW, destH);
+                        auto iconImage = getTintedAtlasIcon(
+                            iconId, destW, destH, iconTint);
                         if (iconImage.isValid()) {
+                            g.setOpacity(0.9F);
                             g.drawImageAt(iconImage, destX, destY);
+                            g.setOpacity(1.0F);
                             drewAtlasIcon = true;
                         } else {
                             const auto& src = spriteIt->second.bounds;
@@ -5064,12 +5109,8 @@ void MainComponent::paintDockAndHud(
                     const float midY = cy;
                     const float bottom = cy + iconRadius * 0.5F;
 
-                    // Dynamically tint based on brightness.
-                    const float brightness = bodyColour.getBrightness();
-                    const juce::Colour iconTint =
-                        brightness > 0.6F
-                            ? juce::Colour::fromRGB(0x20, 0x20, 0x20)
-                            : juce::Colours::white;
+                    // Original Reactable: module icons are always white.
+                    const juce::Colour iconTint = juce::Colours::white;
                     g.setColour(iconTint.withAlpha(0.9F));
 
                     const bool isOscillatorIconDock =
@@ -5200,8 +5241,10 @@ void MainComponent::paintDockAndHud(
 
             juce::Font font(13.0F, juce::Font::plain);
             g.setFont(font);
+            // JUCE 9 removed Font::getStringWidthFloat; measure the text
+            // through GlyphArrangement instead.
             const float textWidth =
-                g.getCurrentFont().getStringWidthFloat(labelText);
+                juce::GlyphArrangement::getStringWidth(font, labelText);
 
             const float extraForPulse =
                 showPulse ? (bubbleDiameter + 6.0F) : 0.0F;

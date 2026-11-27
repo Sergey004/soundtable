@@ -19,6 +19,8 @@ add_test(NAME soundtable-core-tests COMMAND soundtable-core-tests)
 
 # Tracker tests: validate that TrackerEngine can detect amoeba fiducials
 # (amoeba markers) and assign correct IDs based on the marker graphics.
+# Only built when the tracker itself is built (they need OpenCV).
+if(SOUNDTABLE_ENABLE_TRACKER)
 
 find_package(OpenCV REQUIRED core imgproc imgcodecs)
 
@@ -52,3 +54,5 @@ target_compile_definitions(soundtable-tracker-tests
 )
 
 add_test(NAME soundtable-tracker-tests COMMAND soundtable-tracker-tests)
+
+endif() # SOUNDTABLE_ENABLE_TRACKER

@@ -43,6 +43,32 @@ void InteractionSystem::handlePointerDown(const PointerEvent& event)
     // Any new pointer-down gesture cancels active panel drags.
     owner_.activePanelDrag_.reset();
 
+    // Module palette: the "+" button in the dock toggles the palette,
+    // clicking a cube type adds that module to the table.
+    if (owner_.moduleAddButtonBounds_.contains(position)) {
+        owner_.modulePaletteOpen_ = !owner_.modulePaletteOpen_;
+        owner_.repaintWithRateLimit();
+        return;
+    }
+
+    if (owner_.modulePaletteOpen_) {
+        for (std::size_t i = 0; i < owner_.modulePalette_.size(); ++i) {
+            if (! owner_.getModulePaletteCellBounds(i).contains(position)) {
+                continue;
+            }
+
+            owner_.addModuleFromPalette(i);
+            owner_.modulePaletteOpen_ = false;
+            owner_.repaintWithRateLimit();
+            return;
+        }
+
+        // Clicking outside the palette closes it.
+        owner_.modulePaletteOpen_ = false;
+        owner_.repaintWithRateLimit();
+        return;
+    }
+
     // Track touch interface state for visual feedback.
     owner_.isTouchActive_ = true;
     owner_.isTouchHeld_ = false;
@@ -504,7 +530,7 @@ void InteractionSystem::handlePointerDown(const PointerEvent& event)
                 modIt->second.get());
             if (oscModule != nullptr) {
                 oscModule->cycle_mode_forward();
-                owner_.repaint();
+                owner_.repaintWithRateLimit();
                 return;
             }
 
@@ -512,7 +538,7 @@ void InteractionSystem::handlePointerDown(const PointerEvent& event)
                 dynamic_cast<soundtable::FilterModule*>(modIt->second.get());
             if (filterModule != nullptr) {
                 filterModule->cycle_mode_forward();
-                owner_.repaint();
+                owner_.repaintWithRateLimit();
                 return;
             }
 
@@ -531,7 +557,7 @@ void InteractionSystem::handlePointerDown(const PointerEvent& event)
                 }
                 owner_.markSampleplayInstrumentLabelActive(
                     sampleModule->id());
-                owner_.repaint();
+                owner_.repaintWithRateLimit();
                 return;
             }
         }
@@ -2095,7 +2121,7 @@ void InteractionSystem::handlePointerDrag(const PointerEvent& event)
 
         owner_.dockScrollOffset_ = juce::jlimit(minOffset, 0.0F,
                                          owner_.dockScrollOffset_ + dy);
-        owner_.repaint();
+        owner_.repaintWithRateLimit();
         return;
     }
 
@@ -2494,7 +2520,7 @@ void InteractionSystem::handlePointerDrag(const PointerEvent& event)
         // it is on the table.
         owner_.applyControlDropMuteIfNeeded(mods);
 
-        owner_.repaint();
+        owner_.repaintWithRateLimit();
         return;
     }
 
@@ -3149,7 +3175,7 @@ void InteractionSystem::handlePointerUp(const PointerEvent& event)
     // start explicitly on empty musical space.
     owner_.isCutModeActive_ = false;
 
-    owner_.repaint();
+    owner_.repaintWithRateLimit();
 
     owner_.draggedObjectId_ = 0;
     owner_.sideControlObjectId_ = 0;
@@ -3232,7 +3258,7 @@ void InteractionSystem::handleWheel(const WheelEvent& event)
         // if we are already at a boundary, wheel events should not
         // trigger extra frames.
         if (owner_.dockScrollOffset_ != previousOffset) {
-            owner_.repaint();
+            owner_.repaintWithRateLimit();
         }
         return;
     }
@@ -3508,7 +3534,7 @@ void InteractionSystem::handleWheel(const WheelEvent& event)
             }
 
             if (toRepaint) {
-                owner_.repaint();
+                owner_.repaintWithRateLimit();
             }
             return;
         }

@@ -17,6 +17,13 @@ public:
     {
         setUsingNativeTitleBar(true);
         setResizable(true, true);
+
+#if JUCE_WINDOWS
+        // Enable native Windows multi-touch so that several fingers can
+        // manipulate different modules at the same time. JUCE 9 reports
+        // each finger through MouseEvent::source.getIndex().
+        setUsingWindowsMultiTouch(true);
+#endif
         {
             auto iconImage = juce::ImageFileFormat::loadFrom(
                 BinaryData::reactablelogo_png,
@@ -29,7 +36,19 @@ public:
             new MainComponent(audioEngine,
                                std::move(initialSessionPath)),
             true);
-        centreWithSize(getWidth(), getHeight());
+
+        // JUCE 9 requires an existing window (peer) before centring, so
+        // place the window on the screen explicitly and only then show it.
+        if (auto* display =
+                juce::Desktop::getInstance().getDisplays().getPrimaryDisplay()) {
+            const auto workArea = display->userBounds.toNearestInt();
+            const int width = getWidth();
+            const int height = getHeight();
+            setBounds(workArea.getCentreX() - width / 2,
+                      workArea.getCentreY() - height / 2,
+                      width,
+                      height);
+        }
         setVisible(true);
     }
 
@@ -103,6 +122,17 @@ public:
 
     void initialise(const juce::String& commandLineParameters) override
     {
+        // JUCE's default logger only writes to the debugger, which makes
+        // diagnostics invisible on Windows. Mirror the log into a file so
+        // that startup problems can be inspected after the fact.
+        if (auto* fileLogger = new juce::FileLogger(
+                juce::File::getSpecialLocation(
+                    juce::File::tempDirectory)
+                    .getChildFile("soundtable.log"),
+                "Soundtable log")) {
+            juce::Logger::setCurrentLogger(fileLogger);
+        }
+
         // Initialize resource manager before any UI components are created.
         // This will set up the user resource directory and extract bundled
         // resources if needed.
@@ -166,6 +196,10 @@ public:
 
         mainWindow_ = std::make_unique<MainWindow>(
             getApplicationName(), audioEngine_, initialSessionPath);
+
+        // The window is up and visible now; opening the audio device can
+        // block (WASAPI on Windows) and must never delay the UI.
+        audioEngine_.startAudio();
     }
 
     void shutdown() override

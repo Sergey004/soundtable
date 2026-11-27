@@ -1,3 +1,9 @@
-[submodule "JUCE"]
-	path = JUCE
+[submodule "external/fluidsynth"]
+	path = external/fluidsynth
+	url = https://github.com/FluidSynth/fluidsynth
+[submodule "external/argparse"]
+	path = external/argparse
+	url = https://github.com/p-ranav/argparse
+[submodule "external/JUCE"]
+	path = external/JUCE
 	url = https://github.com/juce-framework/JUCE.git

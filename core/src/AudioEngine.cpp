@@ -2,12 +2,139 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
+
+#include <juce_audio_formats/juce_audio_formats.h>
 
 #include "core/AudioGraph.h"
 #include "core/SampleplaySynth.h"
 
+namespace {
+
+// Some of the original Reactable demo samples declare a RIFF size that
+// is larger than the actual file (the WAVs are slightly truncated).
+// JUCE 8 tolerated that, JUCE 9 rejects such files outright. This
+// repairs the RIFF/data chunk sizes in memory so the samples load
+// again.
+bool repairTruncatedWav(const juce::File& source, juce::MemoryBlock& outBytes)
+{
+    juce::MemoryBlock bytes;
+    if (! source.loadFileAsData(bytes) || bytes.getSize() < 44) {
+        return false;
+    }
+
+    const auto* data = static_cast<const std::uint8_t*>(bytes.getData());
+    const auto size = static_cast<std::uint32_t>(bytes.getSize());
+
+    if (std::memcmp(data, "RIFF", 4) != 0 ||
+        std::memcmp(data + 8, "WAVE", 4) != 0) {
+        return false;
+    }
+
+    // Locate the fmt and data chunks.
+    const std::uint8_t* fmtData = nullptr;
+    std::uint32_t fmtSize = 0;
+    const std::uint8_t* audioData = nullptr;
+    std::uint32_t audioBytes = 0;
+
+    std::uint32_t offset = 12;
+    while (offset + 8 <= size) {
+        const auto* chunkId = data + offset;
+        std::uint32_t chunkSize = 0;
+        std::memcpy(&chunkSize, data + offset + 4, sizeof(chunkSize));
+
+        const std::uint32_t payload = offset + 8;
+        const std::uint32_t available = size - payload;
+
+        if (std::memcmp(chunkId, "fmt ", 4) == 0 && chunkSize >= 16) {
+            fmtData = data + payload;
+            fmtSize = std::min(chunkSize, available);
+        } else if (std::memcmp(chunkId, "data", 4) == 0) {
+            audioData = data + payload;
+            audioBytes = std::min(chunkSize, available);
+            break;
+        }
+
+        offset = payload + chunkSize + (chunkSize & 1U);
+    }
+
+    if (fmtData == nullptr || audioData == nullptr || fmtSize < 16) {
+        return false;
+    }
+
+    std::uint16_t channels = 0;
+    std::uint16_t blockAlign = 0;
+    std::memcpy(&channels, fmtData + 2, sizeof(channels));
+    std::memcpy(&blockAlign, fmtData + 12, sizeof(blockAlign));
+
+    if (blockAlign == 0) {
+        return false;
+    }
+
+    // Drop any trailing bytes that do not form a complete frame.
+    audioBytes = (audioBytes / blockAlign) * blockAlign;
+    if (audioBytes == 0) {
+        return false;
+    }
+
+    // Rebuild a canonical WAV: RIFF + fmt + data, no metadata chunks and
+    // exact sizes. JUCE 9 rejects the original files because their
+    // chunk sizes do not match the actual content.
+    juce::MemoryOutputStream out;
+    const auto riffSize = static_cast<std::uint32_t>(4 + (8 + fmtSize) +
+                                                     (8 + audioBytes));
+    out.writeInt(static_cast<std::int32_t>(0x46464952));  // "RIFF"
+    out.writeInt(static_cast<std::int32_t>(riffSize));
+    out.writeInt(static_cast<std::int32_t>(0x45564157));  // "WAVE"
+    out.writeInt(static_cast<std::int32_t>(0x20746d66));  // "fmt "
+    out.writeInt(static_cast<std::int32_t>(fmtSize));
+    out.write(fmtData, fmtSize);
+    out.writeInt(static_cast<std::int32_t>(0x61746164));  // "data"
+    out.writeInt(static_cast<std::int32_t>(audioBytes));
+    out.write(audioData, audioBytes);
+
+    if (out.getDataSize() == 0) {
+        return false;
+    }
+
+    outBytes = std::move(out.getMemoryBlock());
+    return true;
+}
+
+}  // namespace
+
 AudioEngine::AudioEngine()
 {
+    // JUCE 9 requires the audio formats to be registered explicitly.
+    loopFormatManager_.registerFormat(new juce::WavAudioFormat(), false);
+    loopFormatManager_.registerFormat(new juce::FlacAudioFormat(), false);
+    loopFormatManager_.registerFormat(new juce::OggVorbisAudioFormat(), false);
+
+    // The audio device is opened later, in startAudio(), so that a slow
+    // or failing device can never block the UI from appearing. Everything
+    // the UI queries (audio graph, synthesiser) must exist from the
+    // start, though, also in the no-audio mode.
+    sampleplaySynth_ = std::make_unique<soundtable::SampleplaySynth>();
+
+    // Initialise the logical audio graph so that callers can safely
+    // query it even before the Scene has been rebuilt for the first
+    // time. The initial graph is simply empty.
+    audioGraph_ = std::make_unique<soundtable::AudioGraph>();
+}
+
+void AudioEngine::startAudio()
+{
+    if (const char* noAudio = std::getenv("SOUNDTABLE_NO_AUDIO")) {
+        if (noAudio[0] != '\0' && noAudio[0] != '0') {
+            juce::Logger::writeToLog(
+                "[soundtable-core] Audio disabled (SOUNDTABLE_NO_AUDIO)");
+            initError_ = true;
+            noOutputChannels_ = true;
+            return;
+        }
+    }
+
     // Initialise with no inputs and stereo outputs.
     juce::String audioError =
         deviceManager_.initialiseWithDefaultDevices(/*numInputChannels*/ 0,
@@ -28,15 +155,6 @@ AudioEngine::AudioEngine()
         deviceManager_.addAudioCallback(this);
         juce::Logger::writeToLog("[soundtable-core] Audio engine initialised.");
     }
-
-    // Prepare SampleplaySynth instance; the actual SoundFont and
-    // preset will be configured later from the UI thread.
-    sampleplaySynth_ = std::make_unique<soundtable::SampleplaySynth>();
-
-    // Initialise the logical audio graph so that callers can safely
-    // query it even before the Scene has been rebuilt for the first
-    // time. The initial graph is simply empty.
-    audioGraph_ = std::make_unique<soundtable::AudioGraph>();
 
     // Initialise per-voice RNG state for noise waveforms. The
     // xorshift32 algorithm used in the audio callback treats an
@@ -2048,6 +2166,9 @@ void AudioEngine::triggerVoiceEnvelope(const int index)
     }
 
     voiceEnvRetrigger_[index].store(true, std::memory_order_release);
+    voiceTriggerSeconds_[index].store(
+        juce::Time::getMillisecondCounterHiRes() / 1000.0,
+        std::memory_order_relaxed);
 }
 
 bool AudioEngine::loadLoopSampleFromFile(const std::string& moduleId,
@@ -2085,8 +2206,22 @@ bool AudioEngine::loadLoopSampleFromFile(const std::string& moduleId,
     }
 
     if (sharedBuffer == nullptr) {
+        // Declared before the reader so that the repaired bytes and the
+        // stream outlive it.
+        juce::MemoryBlock repairedBytes;
+        std::unique_ptr<juce::MemoryInputStream> repairedStream;
+
         std::unique_ptr<juce::AudioFormatReader> reader(
             loopFormatManager_.createReaderFor(file));
+
+        if (reader == nullptr && repairTruncatedWav(file, repairedBytes)) {
+            auto stream = std::make_unique<juce::MemoryInputStream>(
+                repairedBytes, false);
+            reader.reset(loopFormatManager_.createReaderFor(
+                std::move(stream)));
+            repairedStream = nullptr;
+        }
+
         if (reader == nullptr) {
             if (outError != nullptr) {
                 *outError = "Unsupported audio format";

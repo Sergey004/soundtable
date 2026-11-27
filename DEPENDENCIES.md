@@ -144,3 +144,53 @@ cd build
 cmake -DCMAKE_BUILD_TYPE=Release ..
 cmake --build . --config Release -- -j"$(nproc)"
 ```
+---
+
+# Nota de actualización (JUCE 9 y nuevo layout de submódulos)
+
+Desde esta versión el proyecto usa **JUCE 9.0.6** y los submódulos viven
+bajo `external/`:
+
+```bash
+git submodule update --init --recursive
+# external/JUCE        -> JUCE 9.0.6
+# external/argparse    -> header-only de p-ranav/argparse
+# external/fluidsynth  -> FluidSynth upstream (v2.6.x)
+```
+
+`CMakeLists.txt` espera JUCE en `external/JUCE` (`JUCE_DIR` se puede
+sobrescribir si se usa otra ruta).
+
+## Windows: SDK de FluidSynth
+
+El bloque de FluidSynth para Windows (`core/CMakeLists.txt`, rama `WIN32`)
+usa el SDK oficial precompilado, que **no** se versiona en el repositorio.
+Descargarlo y descomprimirlo en `external/fluidsynth-win64/`:
+
+```bash
+curl -L -o /tmp/fluidsynth.zip \
+  https://github.com/FluidSynth/fluidsynth/releases/download/v2.6.1/fluidsynth-v2.6.1-win10-x64-cpp11.zip
+mkdir -p external/fluidsynth-win64
+unzip /tmp/fluidsynth.zip -d external/fluidsynth-win64/
+mv external/fluidsynth-win64/fluidsynth-v2.6.1-win10-x64-cpp11/* external/fluidsynth-win64/
+```
+
+La estructura esperada es `include/`, `lib/libfluidsynth-*.lib` y
+`bin/*.dll` (las DLL se copian junto al ejecutable tras la compilación).
+La ruta se puede cambiar con `-DSOUNDTABLE_FLUIDSYNTH_SDK=<ruta>`.
+
+## Variables de entorno
+
+| Variable | Efecto |
+|---|---|
+| `SOUNDTABLE_NO_AUDIO=1` | No abre el dispositivo de audio (arranque rápido, CI, pruebas visuales). |
+| `SOUNDTABLE_RENDERER=gl` | En Linux usa composición OpenGL (GPU) en lugar del renderizador por software. Por defecto es `software`. |
+| `SOUNDTABLE_ENGINE=software` | En Windows fuerza el renderizador por software (GDI) en lugar de Direct2D. Útil para comparar consumo de CPU. |
+
+## Multi-touch
+
+En Windows hay que habilitar el multi-touch nativo (`setUsingWindowsMultiTouch`),
+que ya está activo en `core/src/Main.cpp`. En Linux requiere XInput 2.2+.
+Cada dedo se identifica con `MouseEvent::source.getIndex()`; el primer
+puntero conserva los gestos completos (barras laterales, paneles, menú radial)
+y los adicionales mueven y giran módulos de forma independiente.

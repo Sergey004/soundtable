@@ -85,11 +85,11 @@ file(WRITE "${CMAKE_BINARY_DIR}/generated/soundtable_version.h" "// Generated fr
 set(SOUNDTABLE_VERSION_STRING "${PROJECT_VERSION}" CACHE STRING "Soundtable version string")
 
 
-# Path to JUCE as a submodule (expected at JUCE/)
-set(JUCE_DIR "${CMAKE_SOURCE_DIR}/JUCE" CACHE PATH "Path to JUCE source directory")
+# Path to JUCE as a submodule (expected at external/JUCE/)
+set(JUCE_DIR "${CMAKE_SOURCE_DIR}/external/JUCE" CACHE PATH "Path to JUCE source directory")
 
 if (NOT EXISTS "${JUCE_DIR}/CMakeLists.txt")
-    message(WARNING "JUCE not found in ${JUCE_DIR}. Add JUCE as a submodule: git submodule add https://github.com/juce-framework/JUCE.git JUCE")
+    message(WARNING "JUCE not found in ${JUCE_DIR}. Add JUCE as a submodule: git submodule add https://github.com/juce-framework/JUCE.git external/JUCE")
 endif()
 
 if (NOT EXISTS "${CMAKE_SOURCE_DIR}/reacTIVision/ext/libfidtrack/fidtrackX.c")
